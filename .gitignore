@@ -1,0 +1,13 @@
+bin/
+obj/
+artifacts/
+archive/
+backup/
+*.log
+*.user
+.vs/
+*.bak
+*.bak_*
+*.corrupt*
+*.good*
+*.disabled
