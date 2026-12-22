@@ -7,7 +7,7 @@ using Il2CppInterop.Runtime.InteropTypes;
 using MelonLoader;
 using UnityEngine;
 
-[assembly: MelonInfo(typeof(RoomAvatarLimit.Core), "RoomAvatarLimit", "1.1.1", "XingMang")]
+[assembly: MelonInfo(typeof(RoomAvatarLimit.Core), "RoomAvatarLimit", "1.1.2", "XingMang")]
 [assembly: MelonGame(null, null)]
 
 namespace RoomAvatarLimit
@@ -16,23 +16,28 @@ namespace RoomAvatarLimit
     /// Raises the room "sub avatar" placement cap (the "N/M" shown by the drag-and-drop window,
     /// and the count the game validates incoming placements against).
     ///
-    /// Facts (verified against dump_20261002 / GameAssembly disassembly):
-    ///   * `Project.HomeScene.RoomScene.RoomAvatarPlacementLimit` holds
-    ///     `readonly int &lt;MaxSubAvatarCount&gt;k__BackingField` at object offset 0x10 (set by `..ctor(int)`);
-    ///   * `get_MaxRoomAvatarCount` is a unique method returning `MaxSubAvatarCount + 1`;
-    ///   * `get_MaxSubAvatarCount` is an IL2CPP auto-getter folded onto the shared
-    ///     "return field" thunk (RVA 0xCAD9F0, shared by hundreds of getters) => must NOT be patched.
+    /// Facts (verified against dump_20261222 / GameAssembly disassembly):
+    ///   * `RoomAvatarPlacementLimit` holds `readonly int &lt;MaxSubAvatarCount&gt;k__BackingField`
+    ///     at offset 0x10; `get_MaxRoomAvatarCount` returns `MaxSubAvatarCount + 1`;
+    ///     `get_MaxSubAvatarCount` is folded onto a shared thunk => must NOT be patched.
+    ///   * `PlacedSubAvatarSynchronizer` holds its own `_placementLimit` at offset 0x40.
+    ///     If Zenject injected a different `RoomAvatarPlacementLimit` instance there than the
+    ///     ones reachable from the UI holders, the synchronizer would keep enforcing 1:
+    ///       - receiver `TryGetValidSnapshot` rejects any full snapshot with > 1 items
+    ///         (drops it wholesale),
+    ///       - the lobby owner's `ReceiveRequest` (Request / Upsert from the room creator)
+    ///         drops every NEW item once `count >= MaxSubAvatarCount`.
+    ///     So v1.1.2 patches the synchronizer's own `_placementLimit` instance as well
+    ///     (prefixes on the synchronizer's receive/edit methods, before any limit check runs).
     ///
-    /// So we find a live limit instance (reachable from the room UI view / installer) and rewrite
-    /// its backing field. A postfix on the unique `get_MaxRoomAvatarCount` is added as a safety net.
-    ///
-    /// v1.1.0 - make already-placed sub avatars visible to everyone (incl. unmodded players):
-    ///   The full "snapshot" a new joiner pulls is validated by the RECEIVER against its own
-    ///   `MaxSubAvatarCount` (1 in a multi room) and is dropped wholesale when over. A single-item
-    ///   `Upsert` is NOT count-checked, but the receiver's Upsert branch requires the message to
-    ///   hold EXACTLY ONE item. That is why v1.0.1's `Broadcast(Upsert, allItems)` (one message,
-    ///   N items) did nothing. Correct path: on a join, send each placed sub avatar as its own
-    ///   1-item message via `PlacedSubAvatarSynchronizer.SendRequest(Upsert, item)`.
+    /// v1.1.2 - make already-placed sub avatars visible to everyone (incl. unmodded players):
+    ///   * receiver side: per-item `Sync` Upserts are NOT count-checked, only the full snapshot is;
+    ///   * sender side: on a snapshot request, each placed sub avatar is pushed as its own
+    ///     one-item Upsert. When the local player is the lobby owner (or creator) the private
+    ///     `Broadcast(Upsert, [item])` is called directly with a bumped `_revision` (no self
+    ///     `Receive` round-trip and no ReceiveRequest count / snapshot / edit checks); otherwise
+    ///     the old `SendRequest(Upsert, item)` (routes the request to the lobby owner) is used.
+    ///   * the burst is sent twice (1.0 s apart) and re-armed on every new join.
     /// </summary>
     public class Core : MelonMod
     {
@@ -59,23 +64,47 @@ namespace RoomAvatarLimit
             new System.Collections.Generic.HashSet<long>();
 
         // ---------------- per-item re-push (new joiner sees everything) ----------------
+        private const int SyncLimitFieldOffset = 0x40;     // PlacedSubAvatarSynchronizer._placementLimit
+        private const int SyncRevisionFieldOffset = 0x68;  // PlacedSubAvatarSynchronizer._revision
+
         private static readonly string[] SyncTriggers = { "ReceiveRequest", "SendSnapshotTo", "SendRecoverySnapshotTo" };
+        // prefixes that run BEFORE any placement-limit check inside the synchronizer
+        private static readonly string[] SyncLimitFixers =
+        {
+            "Receive", "ReceiveRequest", "ReceiveSync", "TryGetValidSnapshot",
+            "NotifyChanged", "NotifyDeleted", "RequestSnapshot",
+            "SendSnapshotTo", "SendRecoverySnapshotTo", "RefreshAuthority",
+            "ApplySnapshot", "ApplyUpsert", "CanEditSubAvatar", "get_CanEdit",
+        };
         private static bool _syncPatched;
         private static int _syncTries;
         private static MethodInfo _miGetAllItems;
         private static MethodInfo _miSendRequest;
         private static MethodInfo _miIsOwner;
+        private static MethodInfo _miIsCreator;
+        private static MethodInfo _miBroadcast;
         private static Type _opType;
+        private static Type _itemListType;
+        private static MethodInfo _listAdd;
         private static object _sync;          // PlacedSubAvatarSynchronizer instance (owner side)
+        private static IntPtr _syncPtr;
         private static object _items;         // List<PlacedSubAvatarSyncItem> being pushed
         private static PropertyInfo _listCountProp;
+        private static MethodInfo _listCountMethod;
         private static MethodInfo _listGetItem;
         private static int _itemIndex;
         private static int _itemCount;
         private static float _nextItem;
-        private static float _cooldownUntil;
+        private static float _nextArm;
+        private static int _pass;
+        private static bool _modeDecided;
+        private static bool _useDirect;
+        private static int _sentCount;
+        private static int _failCount;
         private const float ItemInterval = 0.1f;   // gap between the per-item sends
-        private const float PushCooldown = 20f;    // at most one re-push burst per this many seconds
+        private const float StartDelay = 0.35f;    // wait after the snapshot went out
+        private const float SecondPassDelay = 1.0f;
+        private const float RearmDelay = 1.0f;     // ignore duplicate trigger storms
 
         public override void OnInitializeMelon()
         {
@@ -89,7 +118,7 @@ namespace RoomAvatarLimit
             catch (Exception ex) { MelonLogger.Warning("[RoomAvatarLimit] prefs: " + ex.Message); }
 
             try { _harmony = new HarmonyLib.Harmony("com.xingmang.roomavatarlimit"); } catch { }
-            MelonLogger.Msg("[RoomAvatarLimit] v1.1.1 loaded (max sub avatars = " + _target + ")");
+            MelonLogger.Msg("[RoomAvatarLimit] v1.1.2 loaded (max sub avatars = " + _target + ")");
         }
 
         public override void OnUpdate()
@@ -167,7 +196,7 @@ namespace RoomAvatarLimit
             }
         }
 
-        // ---------------------------------------------------------------- per-item re-push
+        // ---------------------------------------------------------------- synchronizer limit + per-item re-push
 
         private static void SyncPatch()
         {
@@ -178,47 +207,131 @@ namespace RoomAvatarLimit
             _miGetAllItems = FindMethod(t, "GetAllItems");
             _miSendRequest = FindMethod(t, "SendRequest");
             _miIsOwner = FindMethodNoArg(t, "IsCurrentLobbyOwner");
+            _miIsCreator = FindMethodNoArg(t, "IsRoomCreator");
+            _miBroadcast = FindMethod(t, "Broadcast");
             if (_miGetAllItems == null || _miSendRequest == null) return;
 
             ParameterInfo[] ps = _miSendRequest.GetParameters();
             if (ps.Length == 2) _opType = ps[0].ParameterType;
 
+            if (_miBroadcast != null)
+            {
+                ParameterInfo[] bp = _miBroadcast.GetParameters();
+                if (bp.Length == 2)
+                {
+                    _itemListType = bp[1].ParameterType;
+                    if (_itemListType != null && _itemListType.IsGenericType)
+                    {
+                        Type itemType = _itemListType.GetGenericArguments()[0];
+                        foreach (MethodInfo am in _itemListType.GetMethods(
+                            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
+                        {
+                            ParameterInfo[] ap = am.GetParameters();
+                            if (am.Name == "Add" && ap.Length == 1 && ap[0].ParameterType == itemType)
+                            { _listAdd = am; break; }
+                        }
+                    }
+                }
+            }
+
+            MethodInfo prefix = typeof(Core).GetMethod(nameof(SyncLimitPrefix),
+                BindingFlags.Static | BindingFlags.NonPublic);
             MethodInfo post = typeof(Core).GetMethod(nameof(SyncTriggerPostfix),
                 BindingFlags.Static | BindingFlags.NonPublic);
+
+            int limitPatched = 0;
+            for (int i = 0; i < SyncLimitFixers.Length; i++)
+            {
+                MethodInfo m = FindMethod(t, SyncLimitFixers[i]);
+                if (m == null) continue;
+                try { _harmony.Patch(m, prefix: new HarmonyMethod(prefix)); limitPatched++; } catch { }
+            }
 
             int patched = 0;
             for (int i = 0; i < SyncTriggers.Length; i++)
             {
                 MethodInfo m = FindMethod(t, SyncTriggers[i]);
                 if (m == null) continue;
-                try { _harmony.Patch(m, postfix: new HarmonyMethod(post)); patched++; } catch { }
+                try
+                {
+                    _harmony.Patch(m, postfix: new HarmonyMethod(post));
+                    patched++;
+                }
+                catch { }
             }
             if (patched > 0)
             {
                 _syncPatched = true;
-                MelonLogger.Msg("[RoomAvatarLimit] patched " + patched + " sub-avatar sync trigger(s) for per-item re-push");
+                MelonLogger.Msg("[RoomAvatarLimit] patched " + patched + " sub-avatar sync trigger(s) for per-item re-push" +
+                    " (limit fixers: " + limitPatched + ", direct=" + (_miBroadcast != null && _listAdd != null) + ")");
             }
         }
 
+        // Runs BEFORE the synchronizer's own limit checks: raise the synchronizer's _placementLimit.
+        private static void SyncLimitPrefix(object __instance)
+        {
+            try { PatchSyncLimit(__instance); } catch { }
+        }
+
+        private static void PatchSyncLimit(object sync)
+        {
+            if (sync == null) return;
+            IntPtr sp;
+            try { sp = ((Il2CppObjectBase)sync).Pointer; } catch { return; }
+            if (sp == IntPtr.Zero) return;
+            IntPtr lp;
+            try { lp = Marshal.ReadIntPtr(sp, SyncLimitFieldOffset); } catch { return; }
+            if (lp == IntPtr.Zero) return;
+            int cur;
+            try { cur = Marshal.ReadInt32(lp, MaxSubFieldOffset); } catch { return; }
+            if (cur == _target) return;
+            try { Marshal.WriteInt32(lp, MaxSubFieldOffset, _target); } catch { return; }
+            if (_logged.Add(lp.ToInt64()) && _verbose)
+                MelonLogger.Msg("[RoomAvatarLimit] synchronizer _placementLimit: MaxSubAvatarCount " + cur + " -> " + _target);
+        }
+
         // Fires on every client that receives the sync message; the push itself only runs on the
-        // lobby owner (guarded in PumpPush), and the burst is throttled by PushCooldown.
+        // lobby owner / room creator (decided in PumpPush), and is re-armed on every new join.
         private static void SyncTriggerPostfix(object __instance)
         {
             try
             {
-                if (Time.unscaledTime < _cooldownUntil) return;
+                if (__instance == null) return;
+                if (Time.unscaledTime < _nextArm) return;
+
+                // Only the lobby owner / room creator has authority to push the Sync Upserts.
+                bool isOwner = false, isCreator = false;
+                if (_miIsOwner != null)
+                {
+                    try { isOwner = _miIsOwner.Invoke(__instance, null) is bool b && b; } catch { }
+                }
+                if (_miIsCreator != null)
+                {
+                    try { isCreator = _miIsCreator.Invoke(__instance, null) is bool b2 && b2; } catch { }
+                }
+                bool authority = isOwner || isCreator;
+                if (!authority && _miIsOwner != null && _miIsCreator != null) return;
 
                 object items = _miGetAllItems.Invoke(__instance, null);
                 int n = ListCount(items);
                 if (n <= 0) return;
 
+                PatchSyncLimit(__instance);
+
                 _sync = __instance;
+                _syncPtr = IntPtr.Zero;
+                try { _syncPtr = ((Il2CppObjectBase)__instance).Pointer; } catch { }
                 _items = items;
                 _itemIndex = 0;
                 _itemCount = n;
-                _cooldownUntil = Time.unscaledTime + PushCooldown;
-                _nextItem = Time.unscaledTime + 0.4f;
-                MelonLogger.Msg("[RoomAvatarLimit] join -> re-pushing " + n + " sub-avatar(s), one Upsert each");
+                _pass = 0;
+                _modeDecided = false;
+                _useDirect = false;
+                _sentCount = 0;
+                _failCount = 0;
+                _nextItem = Time.unscaledTime + StartDelay;
+                _nextArm = Time.unscaledTime + RearmDelay;
+                MelonLogger.Msg("[RoomAvatarLimit] join -> re-pushing " + n + " sub-avatar(s), one Upsert each (owner=" + isOwner + " creator=" + isCreator + ")");
             }
             catch { }
         }
@@ -230,30 +343,108 @@ namespace RoomAvatarLimit
 
             try
             {
-                if (_miIsOwner != null)
+                if (_itemIndex >= _itemCount)
                 {
-                    object owner = _miIsOwner.Invoke(_sync, null);
-                    if (owner is bool b && !b) { _items = null; return; }   // only the lobby owner pushes
+                    if (_pass == 0)
+                    {
+                        _pass = 1;
+                        _itemIndex = 0;
+                        _nextItem = Time.unscaledTime + SecondPassDelay;
+                        return;
+                    }
+                    FinishPush();
+                    return;
                 }
 
-                if (_itemIndex >= _itemCount) { _items = null; return; }
+                if (!_modeDecided)
+                {
+                    _modeDecided = true;
+                    bool owner = false;
+                    if (_miIsOwner != null)
+                    {
+                        object r = _miIsOwner.Invoke(_sync, null);
+                        if (r is bool b) owner = b;
+                    }
+                    if (!owner && _miIsCreator != null)
+                    {
+                        try
+                        {
+                            object r2 = _miIsCreator.Invoke(_sync, null);
+                            if (r2 is bool b2) owner = b2;
+                        }
+                        catch { }
+                    }
+                    _useDirect = owner && _miBroadcast != null && _listAdd != null && _opType != null;
+                }
 
                 object item = ListItem(_items, _itemIndex);
                 _itemIndex++;
                 if (item != null)
                 {
-                    object op = _opType != null ? Enum.ToObject(_opType, 1) : (object)1;   // Upsert = 1
-                    // One item per message: SendRequest builds an envelope from a single item,
-                    // which is the only shape the receiver's Upsert branch accepts.
-                    _miSendRequest.Invoke(_sync, new object[] { op, item });
+                    PatchSyncLimit(_sync);
+                    bool ok = false;
+                    if (_useDirect) ok = TryDirectBroadcast(item);
+                    if (!ok)
+                    {
+                        try
+                        {
+                            object op = _opType != null ? Enum.ToObject(_opType, 1) : (object)1;   // Upsert = 1
+                            // One item per message: SendRequest builds an envelope from a single item,
+                            // which is the only shape the receiver's Upsert branch accepts.
+                            _miSendRequest.Invoke(_sync, new object[] { op, item });
+                            ok = true;
+                        }
+                        catch { ok = false; }
+                    }
+                    if (ok) _sentCount++; else _failCount++;
                 }
                 _nextItem = Time.unscaledTime + ItemInterval;
             }
             catch (Exception ex)
             {
-                _items = null;
+                _failCount++;
                 MelonLogger.Warning("[RoomAvatarLimit] re-push: " + ex.Message);
+                FinishPush();
             }
+        }
+
+        // Direct one-item Sync Upsert broadcast from the lobby owner/creator:
+        //   revision++ ; Broadcast(PlacedSubAvatarOperation(1), new List<PlacedSubAvatarSyncItem>{ item })
+        private static bool TryDirectBroadcast(object item)
+        {
+            try
+            {
+                Type lt = _itemListType ?? _items.GetType();
+                object list = Activator.CreateInstance(lt);
+                if (list == null) return false;
+                _listAdd.Invoke(list, new object[] { item });
+
+                if (_syncPtr != IntPtr.Zero)
+                {
+                    long rev = Marshal.ReadInt64(_syncPtr, SyncRevisionFieldOffset);
+                    Marshal.WriteInt64(_syncPtr, SyncRevisionFieldOffset, rev + 1);
+                }
+                object op = Enum.ToObject(_opType, 1);   // Upsert = 1
+                _miBroadcast.Invoke(_sync, new object[] { op, list });
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static void FinishPush()
+        {
+            int sent = _sentCount, fail = _failCount;
+            bool direct = _useDirect;
+            _items = null;
+            _itemIndex = 0;
+            _itemCount = 0;
+            _syncPtr = IntPtr.Zero;
+            if (sent > 0 || fail > 0)
+                MelonLogger.Msg("[RoomAvatarLimit] re-push " + (fail == 0 ? "done" : "partial") +
+                    ": ok=" + sent + " fail=" + fail + (direct ? " (direct sync)" : " (request)"));
         }
 
         private static int ListCount(object list)
@@ -265,6 +456,13 @@ namespace RoomAvatarLimit
                     _listCountProp = list.GetType().GetProperty("Count",
                         BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
                 if (_listCountProp != null) return (int)_listCountProp.GetValue(list);
+                if (_listCountMethod == null)
+                {
+                    foreach (MethodInfo m in list.GetType().GetMethods(
+                        BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
+                        if (m.Name == "get_Count" && m.GetParameters().Length == 0) { _listCountMethod = m; break; }
+                }
+                if (_listCountMethod != null) return (int)_listCountMethod.Invoke(list, null);
             }
             catch { }
             return 0;
@@ -275,9 +473,21 @@ namespace RoomAvatarLimit
             try
             {
                 if (_listGetItem == null)
-                    _listGetItem = list.GetType().GetMethod("get_Item",
-                        BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
-                        null, new[] { typeof(int) }, null);
+                {
+                    Type lt = list.GetType();
+                    foreach (MethodInfo m in lt.GetMethods(
+                        BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
+                    {
+                        if (m.Name == "get_Item" && m.GetParameters().Length == 1)
+                        { _listGetItem = m; break; }
+                    }
+                    if (_listGetItem == null)
+                    {
+                        PropertyInfo p = lt.GetProperty("Item",
+                            BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic);
+                        if (p != null) _listGetItem = p.GetGetMethod(true);
+                    }
+                }
                 if (_listGetItem != null) return _listGetItem.Invoke(list, new object[] { index });
             }
             catch { }
