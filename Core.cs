@@ -7,7 +7,7 @@ using Il2CppInterop.Runtime.InteropTypes;
 using MelonLoader;
 using UnityEngine;
 
-[assembly: MelonInfo(typeof(RoomAvatarLimit.Core), "RoomAvatarLimit", "1.1.2", "XingMang")]
+[assembly: MelonInfo(typeof(RoomAvatarLimit.Core), "RoomAvatarLimit", "1.1.3", "XingMang")]
 [assembly: MelonGame(null, null)]
 
 namespace RoomAvatarLimit
@@ -38,6 +38,8 @@ namespace RoomAvatarLimit
     ///     `Receive` round-trip and no ReceiveRequest count / snapshot / edit checks); otherwise
     ///     the old `SendRequest(Upsert, item)` (routes the request to the lobby owner) is used.
     ///   * the burst is sent twice (1.0 s apart) and re-armed on every new join.
+    ///
+    /// v1.1.3 - silent release: no MelonLogger output at all.
     /// </summary>
     public class Core : MelonMod
     {
@@ -53,15 +55,12 @@ namespace RoomAvatarLimit
         private const float Interval = 0.25f;
 
         private static int _target = 50;
-        private static bool _verbose;
         private static float _next;
         private static HarmonyLib.Harmony _harmony;
         private static bool _patched;
         private static int _tries;
         private static readonly System.Collections.Generic.Dictionary<string, Type> _types =
             new System.Collections.Generic.Dictionary<string, Type>();
-        private static readonly System.Collections.Generic.HashSet<long> _logged =
-            new System.Collections.Generic.HashSet<long>();
 
         // ---------------- per-item re-push (new joiner sees everything) ----------------
         private const int SyncLimitFieldOffset = 0x40;     // PlacedSubAvatarSynchronizer._placementLimit
@@ -99,8 +98,6 @@ namespace RoomAvatarLimit
         private static int _pass;
         private static bool _modeDecided;
         private static bool _useDirect;
-        private static int _sentCount;
-        private static int _failCount;
         private const float ItemInterval = 0.1f;   // gap between the per-item sends
         private const float StartDelay = 0.35f;    // wait after the snapshot went out
         private const float SecondPassDelay = 1.0f;
@@ -113,12 +110,10 @@ namespace RoomAvatarLimit
                 var cat = MelonPreferences.CreateCategory("RoomAvatarLimit", "RoomAvatarLimit");
                 var e = cat.CreateEntry("MaxSubAvatars", 50, "Max sub-avatars placeable in a room");
                 _target = e.Value;
-                _verbose = cat.CreateEntry("VerboseLog", false, "Print RoomAvatarLimit diagnostic logs").Value;
             }
-            catch (Exception ex) { MelonLogger.Warning("[RoomAvatarLimit] prefs: " + ex.Message); }
+            catch { }
 
             try { _harmony = new HarmonyLib.Harmony("com.xingmang.roomavatarlimit"); } catch { }
-            MelonLogger.Msg("[RoomAvatarLimit] v1.1.2 loaded (max sub avatars = " + _target + ")");
         }
 
         public override void OnUpdate()
@@ -132,7 +127,7 @@ namespace RoomAvatarLimit
                 _next = Time.unscaledTime + Interval;
                 Apply();
             }
-            catch (Exception ex) { MelonLogger.Warning("[RoomAvatarLimit] update: " + ex.Message); }
+            catch { }
         }
 
         // ---------------------------------------------------------------- cap
@@ -151,7 +146,6 @@ namespace RoomAvatarLimit
                     BindingFlags.Static | BindingFlags.NonPublic);
                 _harmony.Patch(m, postfix: new HarmonyMethod(post));
                 _patched = true;
-                if (_verbose) MelonLogger.Msg("[RoomAvatarLimit] patched get_MaxRoomAvatarCount (safety net -> " + (_target + 1) + ")");
             }
             catch { }
         }
@@ -190,8 +184,6 @@ namespace RoomAvatarLimit
                     if (cur == _target) continue;
 
                     try { Marshal.WriteInt32(lp, MaxSubFieldOffset, _target); } catch { }
-                    if (_logged.Add(lp.ToInt64()) && _verbose)
-                        MelonLogger.Msg("[RoomAvatarLimit] " + HolderTypes[h] + ": MaxSubAvatarCount " + cur + " -> " + _target);
                 }
             }
         }
@@ -239,12 +231,11 @@ namespace RoomAvatarLimit
             MethodInfo post = typeof(Core).GetMethod(nameof(SyncTriggerPostfix),
                 BindingFlags.Static | BindingFlags.NonPublic);
 
-            int limitPatched = 0;
             for (int i = 0; i < SyncLimitFixers.Length; i++)
             {
                 MethodInfo m = FindMethod(t, SyncLimitFixers[i]);
                 if (m == null) continue;
-                try { _harmony.Patch(m, prefix: new HarmonyMethod(prefix)); limitPatched++; } catch { }
+                try { _harmony.Patch(m, prefix: new HarmonyMethod(prefix)); } catch { }
             }
 
             int patched = 0;
@@ -262,8 +253,6 @@ namespace RoomAvatarLimit
             if (patched > 0)
             {
                 _syncPatched = true;
-                MelonLogger.Msg("[RoomAvatarLimit] patched " + patched + " sub-avatar sync trigger(s) for per-item re-push" +
-                    " (limit fixers: " + limitPatched + ", direct=" + (_miBroadcast != null && _listAdd != null) + ")");
             }
         }
 
@@ -285,9 +274,7 @@ namespace RoomAvatarLimit
             int cur;
             try { cur = Marshal.ReadInt32(lp, MaxSubFieldOffset); } catch { return; }
             if (cur == _target) return;
-            try { Marshal.WriteInt32(lp, MaxSubFieldOffset, _target); } catch { return; }
-            if (_logged.Add(lp.ToInt64()) && _verbose)
-                MelonLogger.Msg("[RoomAvatarLimit] synchronizer _placementLimit: MaxSubAvatarCount " + cur + " -> " + _target);
+            try { Marshal.WriteInt32(lp, MaxSubFieldOffset, _target); } catch { }
         }
 
         // Fires on every client that receives the sync message; the push itself only runs on the
@@ -327,11 +314,8 @@ namespace RoomAvatarLimit
                 _pass = 0;
                 _modeDecided = false;
                 _useDirect = false;
-                _sentCount = 0;
-                _failCount = 0;
                 _nextItem = Time.unscaledTime + StartDelay;
                 _nextArm = Time.unscaledTime + RearmDelay;
-                MelonLogger.Msg("[RoomAvatarLimit] join -> re-pushing " + n + " sub-avatar(s), one Upsert each (owner=" + isOwner + " creator=" + isCreator + ")");
             }
             catch { }
         }
@@ -396,14 +380,11 @@ namespace RoomAvatarLimit
                         }
                         catch { ok = false; }
                     }
-                    if (ok) _sentCount++; else _failCount++;
                 }
                 _nextItem = Time.unscaledTime + ItemInterval;
             }
-            catch (Exception ex)
+            catch
             {
-                _failCount++;
-                MelonLogger.Warning("[RoomAvatarLimit] re-push: " + ex.Message);
                 FinishPush();
             }
         }
@@ -436,15 +417,10 @@ namespace RoomAvatarLimit
 
         private static void FinishPush()
         {
-            int sent = _sentCount, fail = _failCount;
-            bool direct = _useDirect;
             _items = null;
             _itemIndex = 0;
             _itemCount = 0;
             _syncPtr = IntPtr.Zero;
-            if (sent > 0 || fail > 0)
-                MelonLogger.Msg("[RoomAvatarLimit] re-push " + (fail == 0 ? "done" : "partial") +
-                    ": ok=" + sent + " fail=" + fail + (direct ? " (direct sync)" : " (request)"));
         }
 
         private static int ListCount(object list)
