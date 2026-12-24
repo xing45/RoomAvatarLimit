@@ -108,7 +108,7 @@ namespace RoomAvatarLimit
             try
             {
                 var cat = MelonPreferences.CreateCategory("RoomAvatarLimit", "RoomAvatarLimit");
-                var e = cat.CreateEntry("MaxSubAvatars", 50, "Max sub-avatars placeable in a room");
+                var e = cat.CreateEntry("MaxSubAvatars", 50, "Max sub-avatars placeable in a room (0..50)");
                 _target = e.Value;
             }
             catch { }
